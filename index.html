@@ -1692,12 +1692,30 @@ async function resetDemo() {
 // Source: firebase.js
 // Public Firebase web configuration belongs in public/firebase-config.js.
 // No admin credentials or banking secrets belong in the browser.
+// GitHub Pages uses Firebase Authentication only. Full ride hosting requires a separate backend.
+if (!window.RIDEBRIDGE_FIREBASE?.projectId) window.RIDEBRIDGE_FIREBASE = {
+  apiKey: "AIzaSyC-Nuk93xMWLJf_0aHRXtg35ePURobNsPY",
+  authDomain: "same-way-f3d98.firebaseapp.com",
+  projectId: "same-way-f3d98",
+  storageBucket: "same-way-f3d98.firebasestorage.app",
+  messagingSenderId: "350833153196",
+  appId: "1:350833153196:web:967cd8008d9bce2ea4bb09",
+  authOnly: true
+};
+const accountsOnly = window.RIDEBRIDGE_FIREBASE.authOnly === true;
 const firebaseConfigured = () => !!window.RIDEBRIDGE_FIREBASE?.projectId && !!window.RIDEBRIDGE_FIREBASE?.apiKey;
 let firebaseClient;
 async function getFirebase() {
   if (!firebaseConfigured()) throw new Error('Firebase is not connected yet. You can explore every workflow using the fictional demo accounts.');
   if (!firebaseClient) firebaseClient = (async () => {
     const base = 'https://www.gstatic.com/firebasejs/12.6.0/';
+    if (accountsOnly) {
+      const [appLib,authLib]=await Promise.all(['firebase-app.js','firebase-auth.js'].map(file=>import(base+file)));
+      const app=appLib.initializeApp(window.RIDEBRIDGE_FIREBASE);
+      const auth=authLib.getAuth(app);
+      await authLib.setPersistence(auth,authLib.browserSessionPersistence);
+      return {auth,authLib};
+    }
     const [appLib, authLib, dbLib, fnLib] = await Promise.all(['firebase-app.js', 'firebase-auth.js', 'firebase-firestore.js', 'firebase-functions.js'].map(file => import(/* @vite-ignore */base + file)));
     const config = window.RIDEBRIDGE_FIREBASE,
       app = appLib.initializeApp(config),
@@ -1726,8 +1744,28 @@ async function signInFirebase(email, password) {
 }
 async function registerFirebase(data) {
   if (!data.adult) throw new Error('Registration is for eligible adults aged 18 or above.');
-  const f = await getFirebase(),
-    result = await f.authLib.createUserWithEmailAndPassword(f.auth, data.email, data.password);
+  const f = await getFirebase();
+  if (accountsOnly) {
+    if(!data.name.trim()) throw Error('Please enter your name.');
+    // Registration uses an isolated, temporary session so the main app stays signed out.
+    const appLib=await import('https://www.gstatic.com/firebasejs/12.6.0/firebase-app.js');
+    const temporary=appLib.initializeApp(window.RIDEBRIDGE_FIREBASE,'signup-'+crypto.randomUUID());
+    let auth;
+    try {
+      auth=f.authLib.initializeAuth(temporary,{persistence:f.authLib.inMemoryPersistence});
+      const {user}=await f.authLib.createUserWithEmailAndPassword(auth,data.email,data.password);
+      let message='Account created. ';
+      try { await f.authLib.updateProfile(user,{displayName:data.name.trim()}); }
+      catch { message+='Your display name could not be saved. '; }
+      try { await f.authLib.sendEmailVerification(user); message+='Check your email for the verification link, then log in below.'; }
+      catch { message+='Log in below and select Resend verification to request a verification email.'; }
+      return {message};
+    } finally {
+      if(auth) await f.authLib.signOut(auth).catch(()=>{});
+      await appLib.deleteApp(temporary).catch(()=>{});
+    }
+  }
+  const result=await f.authLib.createUserWithEmailAndPassword(f.auth,data.email,data.password);
   await f.command({
     type: 'REGISTER',
     data: {
@@ -4557,6 +4595,7 @@ function AuthModal({
   toast,
   onDemoOwner
 }) {
+  const [notice,setNotice]=useState('');
   const [mode, setMode] = useState(initialMode),
     [form, setForm] = useState({
       name: '',
@@ -4600,13 +4639,22 @@ function AuthModal({
         toast('If this email is registered, a password reset message will arrive.');
         setMode('login');
       } else {
-        if (mode === 'register') await registerFirebase(form);else await signInFirebase(form.email, form.password);
-        toast(mode === 'register' ? 'Account created. Check your email for verification.' : 'Signed in securely with Firebase.');
+        const result = mode === 'register' ? await registerFirebase({...form,email:form.email.trim()}) : await signInFirebase(form.email.trim(),form.password);
+        if (accountsOnly && mode==='register') {
+          localStorage.setItem('sameway-returning','yes');
+          setForm(previous=>({...previous,email:previous.email.trim(),password:''}));
+          setError('');
+          setNotice(result.message);
+          setMode('login');
+          return;
+        }
+        localStorage.setItem('sameway-returning','yes');
+        if(result.warning) toast(result.warning,'error'); else toast(mode === 'register' ? 'Account created. Check your email for verification.' : 'Signed in securely with Firebase.');
         onClose();
       }
     } catch (e) {
       const text = /invalid-credential|user-not-found|wrong-password/.test(e.code || '') ? 'Check your email and password and try again.' : /email-already-in-use/.test(e.code || '') ? 'This email already has an account. Sign in instead.' : e.message;
-      setError(text);
+      setError(({'auth/operation-not-allowed':'Email/password login must be enabled in Firebase Authentication.','auth/configuration-not-found':'Finish setting up Firebase Authentication and enable Email/Password.','auth/network-request-failed':'Check your internet connection and try again.','auth/too-many-requests':'Too many attempts. Please try again later.'})[e.code] || text);
     } finally {
       setBusy(false);
     }
@@ -4616,7 +4664,7 @@ function AuthModal({
     href: "./install.html"
   }, "Install SameWay on Android or Windows");
   return /*#__PURE__*/React.createElement(Modal, {
-    title: mode === 'register' ? 'Your next journey starts here.' : mode === 'reset' ? 'Reset your password.' : 'Welcome to SameWay.',
+    title: mode === 'register' ? 'Create your SameWay account' : mode === 'reset' ? 'Reset your password.' : 'Log in to SameWay',
     subtitle: "Same Route. Shared Ride. Smarter Travel.",
     onClose: onClose
   }, /*#__PURE__*/React.createElement("div", {
@@ -4639,11 +4687,11 @@ function AuthModal({
       setError('');
       setMode('register');
     }
-  }, "Sign up")), !firebaseConfigured() && /*#__PURE__*/React.createElement("div", {
+  }, "Sign up")), notice && mode === "login" && React.createElement("p",{role:"status",className:"notice"},notice), (accountsOnly || !firebaseConfigured()) && /*#__PURE__*/React.createElement("div", {
     className: "notice"
   }, /*#__PURE__*/React.createElement(ShieldCheck, {
     size: 17
-  }), /*#__PURE__*/React.createElement("span", null, "Demo accounts only. Use a made-up email and a unique test password. Return in this same browser to log in. Ride data is shared here.")), /*#__PURE__*/React.createElement("form", {
+  }), /*#__PURE__*/React.createElement("span", null, accountsOnly ? "Email accounts use Firebase. Rides, driver checks and payments are demos on this browser. Use sample ride details only. Previous demo accounts need a new sign-up." : "Demo accounts only. Use a made-up email and a unique test password. Return in this same browser to log in. Ride data is shared here.")), /*#__PURE__*/React.createElement("form", {
     onSubmit: submit,
     className: "auth-form"
   }, mode === 'register' && /*#__PURE__*/React.createElement(React.Fragment, null, /*#__PURE__*/React.createElement(Field, {
@@ -4654,7 +4702,7 @@ function AuthModal({
     maxLength: "80",
     value: form.name,
     onChange: e => edit('name', e.target.value)
-  })), firebaseConfigured() && /*#__PURE__*/React.createElement(React.Fragment, null, /*#__PURE__*/React.createElement(Field, {
+  })), firebaseConfigured() && !accountsOnly && /*#__PURE__*/React.createElement(React.Fragment, null, /*#__PURE__*/React.createElement(Field, {
     label: "Profile photograph"
   }, /*#__PURE__*/React.createElement("div", {
     className: "photo-input"
@@ -4702,7 +4750,7 @@ function AuthModal({
     autoComplete: mode === 'register' ? 'new-password' : 'current-password',
     value: form.password,
     onChange: e => edit('password', e.target.value)
-  })), mode === 'register' && /*#__PURE__*/React.createElement(React.Fragment, null, firebaseConfigured() && /*#__PURE__*/React.createElement(Field, {
+  })), mode === 'register' && /*#__PURE__*/React.createElement(React.Fragment, null, firebaseConfigured() && !accountsOnly && /*#__PURE__*/React.createElement(Field, {
     label: "Travel preference"
   }, /*#__PURE__*/React.createElement("select", {
     value: form.preference,
@@ -5547,7 +5595,7 @@ function App() {
   }, []);
   const validPages = ['welcome', 'find', 'offer', 'rides', 'messages', 'payments', 'safety', 'profile', 'admin'];
   const [page, setPage] = useState(() => validPages.includes(location.hash.slice(1)) ? location.hash.slice(1) : 'find'),
-    [modal, setModal] = useState(() => location.hash === '#signup' ? {
+    [modal, setModal] = useState(() => location.hash === '#signup' || (!actorId && location.hash !== '#login' && !localStorage.getItem('sameway-returning')) ? {
       type: 'auth',
       initialMode: 'register'
     } : !actorId || location.hash === '#login' ? {
@@ -5619,6 +5667,17 @@ function App() {
         setOwnerId(null);
         setIsAdmin(false);
         setCloud(EMPTY_CLOUD);
+        if (accountsOnly) {
+          setMode('demo');
+          if (u) {
+            // The shared demo store gets a fictional label, never an account email or password.
+            acceptPreview({id:'demo-'+u.uid,name:'Demo traveller',email:''});
+            setModal(null);
+          } else {
+            setActorId(old=>old?.startsWith('demo-')?null:old);
+          }
+          return;
+        }
         setMode(u ? 'cloud' : 'demo');
         if (!u) return;
         setModal(null);
@@ -5672,7 +5731,7 @@ function App() {
   }, [id, live]);
   async function switchAccount(next) {
     changeDemoOwner(false);
-    if (live) await signOutFirebase();else if (actorId && !["passenger", "arjun"].includes(actorId)) {
+    if (live || (accountsOnly && authUser)) await signOutFirebase();else if (actorId && !["passenger", "arjun"].includes(actorId)) {
       try {
         await previewAccount("logout");
       } catch (e) {
@@ -5690,7 +5749,7 @@ function App() {
   }
   async function signOut() {
     changeDemoOwner(false);
-    if (live) await signOutFirebase();else if (actorId && !["passenger", "arjun"].includes(actorId)) {
+    if (live || (accountsOnly && authUser)) await signOutFirebase();else if (actorId && !["passenger", "arjun"].includes(actorId)) {
       try {
         await previewAccount("logout");
       } catch (e) {
@@ -5713,7 +5772,7 @@ function App() {
       return false;
     }
     try {
-      if (!live && ['APPLY_DRIVER', 'PUBLISH'].includes(type) && (await previewAccount('session'))?.id !== id) throw Error('Log in with your registered account first.');
+      if (!live && ['APPLY_DRIVER', 'PUBLISH'].includes(type) && (accountsOnly ? !authUser || !authUser.emailVerified || 'demo-'+authUser.uid !== id : (await previewAccount('session'))?.id !== id)) throw Error('Verify your email and sign in again before offering a demo ride.');
       if (live) await cloudCommand(type, data);else setDemo(await mutate({
         type,
         data
@@ -5903,7 +5962,11 @@ function App() {
   }), "Sign out"))), /*#__PURE__*/React.createElement("main", {
     className: "page-content",
     key: page + '-' + user.id
-  }, /*#__PURE__*/React.createElement("div", {
+  }, accountsOnly && authUser && React.createElement('div',{className:'notice',style:{display:'flex',flexWrap:'wrap',gap:10,alignItems:'center'}},
+    React.createElement('span',null,'Signed in as '+(authUser.displayName || authUser.email)+'. '+(authUser.emailVerified?'Email verified.':'Verify your email, then sign in again.')+' Rides and payments are simulated.'),
+    !authUser.emailVerified && React.createElement('button',{className:'text-btn',onClick:async()=>{try{const f=await getFirebase();await f.authLib.sendEmailVerification(f.auth.currentUser);toast('Verification email sent.');}catch(err){toast(err.message,'error');}}},'Resend verification'),
+    React.createElement('button',{className:'text-btn',onClick:signOut},'Sign out')
+  ), /*#__PURE__*/React.createElement("div", {
     className: "sw-install-strip"
   }, /*#__PURE__*/React.createElement("img", {
     src: "./icon-192.png",
@@ -5953,7 +6016,7 @@ function App() {
     className: "demo-status-bar"
   }, /*#__PURE__*/React.createElement(Sparkles, {
     size: 12
-  }), /*#__PURE__*/React.createElement("span", null, live ? 'Payments are recorded manually' : 'Prototype · fictional people & journeys · simulated payments'), !live && /*#__PURE__*/React.createElement("button", {
+  }), /*#__PURE__*/React.createElement("span", null, live ? 'Payments are recorded manually' : 'Prototype · fictional people & journeys · simulated payments'), !live && !authUser && /*#__PURE__*/React.createElement("button", {
     onClick: () => setModal({
       type: 'auth'
     })
