@@ -1,0 +1,18 @@
+{
+  "id":"./",
+  "name":"SameWay",
+  "short_name":"SameWay",
+  "description":"Find shared journeys and manage your rides.",
+  "start_url":"./#find",
+  "scope":"./",
+  "display":"standalone",
+  "background_color":"#ffffff",
+  "theme_color":"#ce1522",
+  "categories":["travel","navigation"],
+  "icons":[
+    {"src":"./icon-192.png","sizes":"192x192","type":"image/png","purpose":"any"},
+    {"src":"./icon-512.png","sizes":"512x512","type":"image/png","purpose":"any"},
+    {"src":"./maskable.png","sizes":"512x512","type":"image/png","purpose":"maskable"}
+  ],
+  "shortcuts":[{"name":"Find rides","url":"./#find"},{"name":"My rides","url":"./#rides"},{"name":"Payments","url":"./#payments"}]
+}
