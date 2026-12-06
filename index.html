@@ -4501,7 +4501,41 @@ async function readProfilePhoto(file) {
     reader.readAsDataURL(file);
   });
 }
+async function browserPreviewAccount(action, data) {
+  const prefix = 'sameway-test-v1:' + new URL('.',location.href).pathname + ':';
+  const session = prefix + 'session';
+  const profile = record => record ? {id:record.id,name:record.name,email:record.email} : null;
+  if (action === 'logout') { sessionStorage.removeItem(session); return null; }
+  if (action === 'session') {
+    const key = sessionStorage.getItem(session);
+    return key ? profile(JSON.parse(localStorage.getItem(key))) : null;
+  }
+  const email = String(data.email || '').trim().toLowerCase();
+  const name = String(data.name || '').trim();
+  if (!email || !data.password || data.password.length < 8 || data.password.length > 128)
+    throw Error('Enter an email and a test password of 8 to 128 characters.');
+  const key = prefix + 'profile:' + email;
+  const run = async () => {
+    let record = JSON.parse(localStorage.getItem(key));
+    const signup = action === 'register';
+    if (signup && (!name || !data.adult)) throw Error('Registration requires a name and adult eligibility.');
+    if (signup && record) throw Error('This email already has a test account here. Log in instead.');
+    if (!signup && (action !== 'login' || !record)) throw Error('Check your test email and password on this browser.');
+    const salt = signup ? crypto.getRandomValues(new Uint8Array(16)) : Uint8Array.from(record.salt);
+    const material = await crypto.subtle.importKey('raw',new TextEncoder().encode(data.password),'PBKDF2',false,['deriveBits']);
+    const bits = await crypto.subtle.deriveBits({name:'PBKDF2',salt,iterations:600000,hash:'SHA-256'},material,256);
+    const hash = Array.from(new Uint8Array(bits)).join('.');
+    if (signup) {
+      record = {id:crypto.randomUUID(),name,email,salt:Array.from(salt),hash};
+      localStorage.setItem(key,JSON.stringify(record));
+    } else if (hash !== record.hash) throw Error('Check your test email and password on this browser.');
+    sessionStorage.setItem(session,key);
+    return profile(record);
+  };
+  return navigator.locks ? navigator.locks.request(prefix+'accounts',run) : run();
+}
 async function previewAccount(action, data = {}) {
+  if (!['localhost','127.0.0.1'].includes(location.hostname)) return browserPreviewAccount(action,data);
   const response = await fetch('/account/' + action, {
     method: 'POST',
     headers: {
@@ -4581,28 +4615,6 @@ function AuthModal({
     className: "sw-install-link",
     href: "./install.html"
   }, "Install SameWay on Android or Windows");
-  if (!firebaseConfigured() && !['127.0.0.1', 'localhost'].includes(location.hostname)) return /*#__PURE__*/React.createElement(Modal, {
-    title: "Welcome to SameWay",
-    subtitle: "Explore the ride-sharing preview",
-    onClose: onClose
-  }, /*#__PURE__*/React.createElement("div", {
-    className: "auth-body"
-  }, /*#__PURE__*/React.createElement("div", {
-    className: "auth-wordmark"
-  }, /*#__PURE__*/React.createElement(BridgeLogo, null), "SameWay"), /*#__PURE__*/React.createElement("p", null, "This version uses fictional rides. Registration and live payments are unavailable."), /*#__PURE__*/React.createElement("div", {
-    className: "demo-account-buttons"
-  }, /*#__PURE__*/React.createElement(Button, {
-    onClick: () => {
-      switchAccount('passenger');
-      onClose();
-    }
-  }, "Demo passenger"), /*#__PURE__*/React.createElement(Button, {
-    variant: "outline",
-    onClick: () => {
-      switchAccount('arjun');
-      onClose();
-    }
-  }, "Demo driver")), installLink));
   return /*#__PURE__*/React.createElement(Modal, {
     title: mode === 'register' ? 'Your next journey starts here.' : mode === 'reset' ? 'Reset your password.' : 'Welcome to SameWay.',
     subtitle: "Same Route. Shared Ride. Smarter Travel.",
@@ -4631,7 +4643,7 @@ function AuthModal({
     className: "notice"
   }, /*#__PURE__*/React.createElement(ShieldCheck, {
     size: 17
-  }), /*#__PURE__*/React.createElement("span", null, "Local preview only. Use fictional details and a test password. Ride data is shared in this browser.")), /*#__PURE__*/React.createElement("form", {
+  }), /*#__PURE__*/React.createElement("span", null, "Demo accounts only. Use a made-up email and a unique test password. Return in this same browser to log in. Ride data is shared here.")), /*#__PURE__*/React.createElement("form", {
     onSubmit: submit,
     className: "auth-form"
   }, mode === 'register' && /*#__PURE__*/React.createElement(React.Fragment, null, /*#__PURE__*/React.createElement(Field, {
@@ -5812,7 +5824,7 @@ function App() {
     value: id,
     lang: id,
     "data-verbatim": true
-  }, name)))), !id ? /*#__PURE__*/React.createElement("div", {
+  }, name)))), (!id || (!live && ['passenger','arjun'].includes(id))) && React.createElement("div", {
     className: "entry-actions"
   }, /*#__PURE__*/React.createElement("button", {
     onClick: () => setModal({
@@ -5823,7 +5835,7 @@ function App() {
       type: "auth",
       initialMode: "register"
     })
-  }, "Sign up")) : /*#__PURE__*/React.createElement(React.Fragment, null, /*#__PURE__*/React.createElement("button", {
+  }, "Sign up")), id && React.createElement(React.Fragment, null, React.createElement("button", {
     className: "icon-btn",
     "aria-label": "Notifications",
     onClick: showInbox
