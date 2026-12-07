@@ -1194,7 +1194,7 @@ async function getFirebase() {
     const config = window.RIDEBRIDGE_FIREBASE,
       app = appLib.initializeApp(config),
       auth = authLib.getAuth(app),
-      db = dbLib.getFirestore(app),
+      db = dbLib.initializeFirestore(app,{experimentalAutoDetectLongPolling:true}),
       functions = fnLib.getFunctions(app, config.region || 'asia-south1');
     if (config.emulators) {
       authLib.connectAuthEmulator(auth, 'http://127.0.0.1:9099');
@@ -1232,6 +1232,23 @@ async function cloudCommand(type, data = {}) {
     data
   })).data;
 }
+// Only a matched pair of new, unprivileged documents can be created by a member.
+async function saveFirstProfile(mobile){
+ const f=await getFirebase(),u=f.auth.currentUser,d=f.dbLib;
+ if(!u)throw Error('Please sign in again.');
+ const basic={name:'Member',photo:'',preference:'both',adult:false};
+ const batch=d.writeBatch(f.db);
+ batch.set(d.doc(f.db,'users',u.uid),{...basic,verified:false,licenceVerified:false,vehicleVerified:false,rating:0,trips:0,reviewCount:0,reviewSum:0});
+ batch.set(d.doc(f.db,'profiles',u.uid),{...basic,mobile,email:u.email});
+ let timer;
+ try{
+   await Promise.race([batch.commit(),new Promise((_,reject)=>{timer=setTimeout(()=>reject(Error('Profile save is still unconfirmed. Check your profile after reconnecting.')),10000)})]);
+ }catch(e){
+   if(e.code!=='permission-denied')throw e;
+   // Older deployments use the validated callable exclusively.
+   try{await cloudCommand('REGISTER',{mobile})}catch(err){throw Error('Could not save your profile. Ask the site owner to deploy the latest Firestore rules. '+err.message)}
+ }finally{clearTimeout(timer)}
+}
 async function subscribeCloud(user, update, error) {
   const f = await getFirebase(),
     d = f.dbLib,
@@ -1253,7 +1270,7 @@ async function subscribeCloud(user, update, error) {
   const token = await user.getIdTokenResult();
   const watch = (name, source) => stops.push(d.onSnapshot(source || d.collection(f.db, name), {includeMetadataChanges:true}, s => {
     if(name==='rides'){current.loaded=true;current.cached=s.metadata.fromCache;}
-    if(name==='users')current.profilesLoaded=true;
+    if(name==='users')current.profilesLoaded=!s.metadata.fromCache&&!s.metadata.hasPendingWrites;
     current[name] = s.docs.map(x => ({
       ...x.data(),
       id: x.id
@@ -1282,13 +1299,13 @@ async function subscribeCloud(user, update, error) {
       ...current
     });
   }, error));
-  stops.push(d.onSnapshot(d.doc(f.db, 'profiles', user.uid), snap => {current.profileReady=true;
-    if (snap.exists()) {
-      current.privateProfile = snap.data();
-      update({
-        ...current
-      });
-    }
+  stops.push(d.onSnapshot(d.doc(f.db,'profiles',user.uid),{includeMetadataChanges:true},snap=>{current.profileReady=!snap.metadata.fromCache&&!snap.metadata.hasPendingWrites;current.privateProfile=snap.data()||null;
+
+
+
+
+
+
   update({...current});}, error));
   return () => stops.forEach(fn => fn());
 }
@@ -2453,7 +2470,7 @@ from:'',to:'',fromLocation:null,toLocation:null,
     className: "section-heading"
   }, /*#__PURE__*/React.createElement("div", null, /*#__PURE__*/React.createElement("h2", null, "Available rides ", /*#__PURE__*/React.createElement("span", {
     className: "count"
-  }, rides.length)), /*#__PURE__*/React.createElement("p", null, query.from?query.from+" to "+query.to:"All routes", /*#__PURE__*/React.createElement("span", null, " \xB7 "), /*#__PURE__*/React.createElement(DateLabel, {
+  }, state.ridesUnavailable?"—":rides.length)), /*#__PURE__*/React.createElement("p", null, query.from?query.from+" to "+query.to:"All routes", /*#__PURE__*/React.createElement("span", null, " \xB7 "), /*#__PURE__*/React.createElement(DateLabel, {
     date: query.date
   }))), /*#__PURE__*/React.createElement("button", {
     className: `filter-button ${filters ? 'active' : ''}`,
@@ -2548,9 +2565,9 @@ to:query.to||r.to
     onDetails: () => onDetails(r.id, query),
     onRequest: () => onRequest(r.id, query)
   }))), !rides.length && /*#__PURE__*/React.createElement(Empty, {
-    title: "No rides on this route yet",
-    description: "Try another date, fewer passengers, or a nearby route.",
-    action: /*#__PURE__*/React.createElement(Button, {
+title:state.ridesUnavailable?"Live availability is unavailable":"No rides on this route yet",
+description:state.ridesUnavailable?"Your search is ready. Results will appear when the ride database connects.":"Try another date, fewer passengers, or a nearby route.",
+    action: !state.ridesUnavailable && /*#__PURE__*/React.createElement(Button, {
       onClick: () => navigate('offer')
     }, "Offer a ride")
   }), /*#__PURE__*/React.createElement("p", {
@@ -3920,7 +3937,7 @@ function AuthModal({initialMode,onClose}){
  if(!signup){await signInFirebase(email,v.password);onClose();return}
  const mobile=phone(v.mobile);creating=true;
  await f.authLib.createUserWithEmailAndPassword(f.auth,email,v.password);
- try{await cloudCommand('REGISTER',{mobile});sessionStorage.removeItem("profileIssue")}catch(err){sessionStorage.setItem('profileIssue','Account created. Save your mobile number to finish. '+err.message)}
+ try{await saveFirstProfile(mobile);sessionStorage.removeItem("profileIssue")}catch(err){sessionStorage.setItem('profileIssue','Account created. Save your mobile number to finish. '+err.message)}
  finally{location.reload()}
  }catch(err){creating=false;say(err.message)}finally{wait(false)}
  }
@@ -4662,7 +4679,14 @@ const [ready,restored]=useState(false),[notice,inform]=useState(()=>sessionStora
     [notices, setNotices] = useState(false),
     [profileMenu, setProfileMenu] = useState(false),
     [toasts, setToasts] = useState([]);
-  const live=true,state=cloud,id=authUser?.uid,publicUser = state.users.find(u => u.id === id);
+  const live=true,id=authUser?.uid;
+  const online=!!cloud.loaded&&!cloud.cached&&!failure;
+  const state={...cloud,rides:online?cloud.rides:[],ridesUnavailable:!online};
+  const publicUser=state.users.find(u=>u.id===id);
+  const profileKnown=cloud.profilesLoaded&&cloud.profileReady;
+  const canUseRides=online&&profileKnown&&!!publicUser&&!!cloud.privateProfile;
+  const [slow,setSlow]=useState(false);
+  useEffect(()=>{setSlow(false);if(!id||online&&profileKnown)return;const t=setTimeout(()=>setSlow(true),8000);return ()=>clearTimeout(t)},[id,online,profileKnown]);
   const user = publicUser ? {
     ...publicUser,
     ...(live ? state.privateProfile || {} : {})
@@ -4777,6 +4801,7 @@ if(valid())setFailure(e.message)
   const switchAccount=undefined;
   async function signOut(){await signOutFirebase();navigate('find');setModal({type:'auth'})}
   async function act(type, data = {}) {
+    if (!canUseRides){toast('Connect to the ride database and finish your profile first.','error');return false;}
     if (!id) {
       setModal({
         type: 'auth'
@@ -4849,11 +4874,11 @@ await cloudCommand(type,data);
   const h=React.createElement;
   const panel=(title,...items)=>h('main',{className:'panel driver-form',style:{maxWidth:510,margin:'10vh auto',padding:28}},h('strong',null,'SameWay'),h('h1',null,title),...items);
   const logout=h(Button,{variant:'outline',onClick:signOut},'Sign out');
-  const retry=h(Button,{onClick:()=>location.reload()},'Refresh');
+  const retry=h(Button,{onClick:()=>location.reload()},'Retry');
 if(failure&&!authUser)return panel('Could not connect to Firebase',failure,retry);if(!ready)return panel('Restoring your session…');  if(!authUser)return panel('Find a shared ride',h('p',null,failure||'Sign in to see rides posted by other members.'),h(Button,{onClick:()=>setModal({type:'auth'})},'Log in'),h(Button,{variant:'outline',onClick:()=>setModal({type:'auth',initialMode:'register'})},'Sign up'),modal?.type==='auth'&&h(AuthModal,{initialMode:modal.initialMode,onClose:()=>setModal(null),toast:msg=>setFailure(msg)}));
 
- if(failure||!cloud.loaded||!cloud.profilesLoaded||!cloud.profileReady||cloud.cached)return panel(failure?'Shared rides unavailable':'Connecting to shared rides',h('p',null,failure||'Waiting for Firebase. Check your connection.'),retry,logout);
- if(!publicUser)return panel('Save your mobile number',h('p',null,notice),h('form',{className:'auth-form',onSubmit:async e=>{e.preventDefault();try{await cloudCommand('REGISTER',{mobile:phone(e.currentTarget.mobile.value)});sessionStorage.removeItem('profileIssue');inform('')}catch(err){inform(err.message)}}},h('label',null,'Mobile number',h('input',{name:'mobile',type:'tel',required:true})),h(Button,{type:'submit'},'Save')),logout);
+ const connectionNotice=(!online||!profileKnown)&&h('section',{className:'notice',role:'status'},h('strong',null,'You are signed in. '),failure?'Ride database access failed. '+failure:slow?'Live rides are unavailable. The site owner should check the Firestore database and access rules.':'Connecting to the ride database…', ' ',retry,' ',logout);
+ const setup=online&&profileKnown&&!publicUser&&panel('Save your mobile number',h('p',null,notice),h('form',{className:'auth-form',onSubmit:async e=>{e.preventDefault();try{await saveFirstProfile(phone(e.currentTarget.mobile.value));sessionStorage.removeItem('profileIssue');inform('')}catch(err){inform(err.message)}}},h('label',null,'Mobile number',h('input',{name:'mobile',type:'tel',required:true})),h(Button,{type:'submit'},'Save')),logout);
 
   const showInbox = () => {
     setNotices(v => !v);
@@ -4980,10 +5005,10 @@ if(failure&&!authUser)return panel('Could not connect to Firebase',failure,retry
   }), "Sign out"))), /*#__PURE__*/React.createElement("main", {
     className: "page-content",
     key: page + '-' + user.id
-},!authUser.emailVerified&&h('div',{className:'notice'},'Verify your email before offering or requesting rides. ',h(Button,{onClick:async()=>{try{await authUser.reload();if(authUser.emailVerified){await authUser.getIdToken(true);location.reload();return}const f=await getFirebase();await f.authLib.sendEmailVerification(authUser);inform('Check your email, open the link and refresh this page.')}catch(e){inform(e.message)}}},'Verify email'),notice),
-page==='profile'&&h('a',{href:'./install.html'},'Install SameWay'),page==='profile'&&h('section',{className:'panel driver-form'},h('h2',null,'Driver details'),cloud.application?h('p',null,[cloud.application.status,cloud.application.vehicle,cloud.application.registration,'Born '+cloud.application.dob,'Licence expires '+cloud.application.expiry].join(' · ')):h('p',null,'Add your driver details when you publish your first ride.'),h(Button,{onClick:()=>navigate('offer')},'Publish ride')),
+},connectionNotice,setup,online&&profileKnown&&publicUser&&!cloud.privateProfile&&h("p",{role:"alert"},"Your private profile is missing. Contact the site owner."),!authUser.emailVerified&&h('div',{className:'notice'},'Verify your email before offering or requesting rides. ',h(Button,{onClick:async()=>{try{await authUser.reload();if(authUser.emailVerified){await authUser.getIdToken(true);location.reload();return}const f=await getFirebase();await f.authLib.sendEmailVerification(authUser);inform('Check your email, open the link and refresh this page.')}catch(e){inform(e.message)}}},'Verify email'),notice),
+page==='profile'&&h('a',{href:'./install.html'},'Install SameWay'),canUseRides&&page==='profile'&&h('section',{className:'panel driver-form'},h('h2',null,'Driver details'),cloud.application?h('p',null,[cloud.application.status,cloud.application.vehicle,cloud.application.registration,'Born '+cloud.application.dob,'Licence expires '+cloud.application.expiry].join(' · ')):h('p',null,'Add your driver details when you publish your first ride.'),h(Button,{onClick:()=>navigate('offer')},'Publish ride')),
 
-page === 'owner' && (showOwner ? /*#__PURE__*/React.createElement(OwnerPage, {
+!canUseRides&&!['find','welcome','safety'].includes(page)&&h('section',{className:'panel driver-form'},h('p',null,'This page needs a connected ride profile.'),h(Button,{onClick:()=>navigate('find')},'Find rides')),page === 'owner' && (showOwner ? /*#__PURE__*/React.createElement(OwnerPage, {
     live: live,
     users: live ? EMPTY_CLOUD.users : demo.users
   }) : /*#__PURE__*/React.createElement(Empty, {
@@ -5008,7 +5033,7 @@ page === 'owner' && (showOwner ? /*#__PURE__*/React.createElement(OwnerPage, {
   }, "Get started"))), " ", page === 'find' && /*#__PURE__*/React.createElement(FindPage, _extends({}, common, {
     onDetails: openRide,
     onRequest: openRide
-  })), " ", page === 'offer' && /*#__PURE__*/React.createElement(OfferPage, common), " ", page === 'rides' && /*#__PURE__*/React.createElement(RidesPage, common), " ", page === 'messages' && /*#__PURE__*/React.createElement(MessagesPage, common), " ", page === 'payments' && /*#__PURE__*/React.createElement(PaymentsPage, common), " ", page === 'safety' && /*#__PURE__*/React.createElement(SafetyPage, common), " ", page === 'profile' && /*#__PURE__*/React.createElement(React.Fragment, null, /*#__PURE__*/React.createElement(ProfilePage, common), /*#__PURE__*/React.createElement(ReviewsPanel, common)), " ", page === 'admin' && (!live || isAdmin ? /*#__PURE__*/React.createElement(AdminPage, _extends({}, common, {
+  })), " ", canUseRides&&page === 'offer' && /*#__PURE__*/React.createElement(OfferPage, common), " ", canUseRides&&page === 'rides' && /*#__PURE__*/React.createElement(RidesPage, common), " ", canUseRides&&page === 'messages' && /*#__PURE__*/React.createElement(MessagesPage, common), " ", canUseRides&&page === 'payments' && /*#__PURE__*/React.createElement(PaymentsPage, common), " ", page === 'safety' && /*#__PURE__*/React.createElement(SafetyPage, common), " ", canUseRides&&page === 'profile' && /*#__PURE__*/React.createElement(React.Fragment, null, /*#__PURE__*/React.createElement(ProfilePage, common), /*#__PURE__*/React.createElement(ReviewsPanel, common)), " ", canUseRides&&page === 'admin' && (!live || isAdmin ? /*#__PURE__*/React.createElement(AdminPage, _extends({}, common, {
     admin: admin
   })) : /*#__PURE__*/React.createElement(Empty, {
     title: "Administrator access required",
